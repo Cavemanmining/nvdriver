@@ -112,6 +112,12 @@ fn rmw(io: &mut impl FalconIo, a: u32, clear: u32, set: u32) {
     io.wr(a, (v & !clear) | set);
 }
 
+/// A PRI access error read back instead of a register value (`0xbadf....`, e.g. `0xbadf5040` for a timed-out or
+/// unpowered unit). Not a value any polled falcon register (DMACTL, CPUCTL) holds in normal operation.
+pub const fn is_pri_error(v: u32) -> bool {
+    v >> 16 == 0xbadf
+}
+
 /// Polls `cond(reg value)` on `a` until true or `timeout_us`; sleeps `step_us` between reads. All-ones (the device
 /// gone from the bus) ends the poll at once.
 fn poll(
@@ -129,12 +135,14 @@ fn poll(
         if v == u32::MAX {
             return Err(FlcnError::new(Stage::DeviceGone, a, v));
         }
-        if cond(v) {
+        // a PRI error (0xbadfxxxx: falcon not responding) clears most bits and would read as "scrub done"; it
+        // never satisfies a poll, so it ends as a timeout carrying that value
+        if !is_pri_error(v) && cond(v) {
             return Ok(v);
         }
         if io.now_us() > end {
             let v = io.rd(a);
-            return if cond(v) {
+            return if !is_pri_error(v) && cond(v) {
                 Ok(v)
             } else {
                 Err(FlcnError::new(stage, a, v))

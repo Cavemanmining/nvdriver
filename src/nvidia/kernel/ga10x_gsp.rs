@@ -693,6 +693,7 @@ impl Ga10xGsp {
         };
         let name = usize::from(which.min(3));
         if !buf.live {
+            self.error(b"tu: hs slot has no image (slot, falcon)\0", u64::from(which), u64::from(b), 0, 0);
             return Err(EINVAL);
         }
         self.note(
@@ -771,9 +772,21 @@ impl Ga10xGsp {
                     desc.data_dma_base,
                     u64::from(dsize),
                 );
-                if ctx != tu::BL_CTX_DMA || (u64::from(lo) | u64::from(hi) << 32) != desc.code_dma_base {
-                    // diagnostic only: NVIDIA has no such check, so the start goes ahead
-                    self.error(b"tu: BL desc readback mismatch\0", u64::from(ctx), u64::from(lo), u64::from(hi), 0);
+                if ctx != tu::BL_CTX_DMA
+                    || (u64::from(lo) | u64::from(hi) << 32) != desc.code_dma_base
+                    || dsize != desc.data_size
+                {
+                    // review: NVIDIA has no such check, but a descriptor that did not land in DMEM would make the
+                    // bootloader DMA from a wrong system address: refuse to start the CPU (the falcon stays halted)
+                    self.error(
+                        b"tu: BL desc readback mismatch, CPU not started (ctxDma, codeDmaBase lo, hi, dataSize)\0",
+                        u64::from(ctx),
+                        u64::from(lo),
+                        u64::from(hi),
+                        u64::from(dsize),
+                    );
+                    self.tu_dump(b);
+                    return Err(EIO);
                 }
             }
             fw::TU_BOOT_DIRECT => {
@@ -785,10 +798,8 @@ impl Ga10xGsp {
                     Some(u32::from_le_bytes(w))
                 })
                 .map_err(|e| {
+                    self.tu_error(b"tu: direct load failed (falcon, stage, register, value)\0", b, e);
                     tu_errno(e)
-                })
-                .inspect_err(|_| {
-                    self.error(b"tu: direct load failed (falcon, slot)\0", u64::from(b), u64::from(which), 0, 0);
                 })?;
             }
             _ => return Err(EINVAL),
@@ -804,6 +815,12 @@ impl Ga10xGsp {
         if let Err(e) = r {
             self.tu_error(b"tu: hs did not halt (falcon, stage, register, value)\0", b, e);
             self.tu_dump(b);
+            // review: stop the falcon (bounded engine reset) before the caller frees the image it may still DMA from
+            // (fwsec_frts frees slot 3 right after an error)
+            if e.stage != tu::Stage::DeviceGone {
+                let r = self.tu_reset(b);
+                self.note(b"tu: falcon reset after the failed start (falcon, result)\0", u64::from(b), r.err().unwrap_or(0) as u64, 0, 0);
+            }
             return Err(tu_errno(e));
         }
         Ok((m0, m1))

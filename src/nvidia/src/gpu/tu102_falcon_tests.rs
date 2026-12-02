@@ -322,3 +322,38 @@ fn a_device_gone_from_the_bus_ends_polls_at_once() {
     let e = wait_halt(&mut Gone, GSP_BASE, 1_000_000).unwrap_err();
     assert_eq!(e.stage, Stage::DeviceGone);
 }
+
+#[test]
+fn a_pri_error_never_reads_as_scrub_done_or_halted() {
+    struct Pri(u64);
+    impl FalconIo for Pri {
+        fn rd(&mut self, _: u32) -> u32 {
+            0xbadf_5040 // DMACTL bits 1/2 clear and CPUCTL bit 4 clear: both tests would pass on bits alone
+        }
+        fn wr(&mut self, _: u32, _: u32) {}
+        fn now_us(&mut self) -> u64 {
+            self.0
+        }
+        fn delay_us(&mut self, us: u32) {
+            self.0 += u64::from(us);
+        }
+    }
+    let e = reset(&mut Pri(0), GSP_BASE, 0, 1_000).unwrap_err();
+    assert_eq!((e.stage, e.value), (Stage::ResetScrub, 0xbadf_5040));
+    struct PriHalt(u64);
+    impl FalconIo for PriHalt {
+        fn rd(&mut self, _: u32) -> u32 {
+            0xbadf_1110 // bit 4 set
+        }
+        fn wr(&mut self, _: u32, _: u32) {}
+        fn now_us(&mut self) -> u64 {
+            self.0
+        }
+        fn delay_us(&mut self, us: u32) {
+            self.0 += u64::from(us);
+        }
+    }
+    let e = wait_halt(&mut PriHalt(0), SEC2_BASE, 1_000).unwrap_err();
+    assert_eq!(e.stage, Stage::Halt);
+    assert!(is_pri_error(0xbadf_0000) && !is_pri_error(0x0000_0010) && !is_pri_error(u32::MAX));
+}
