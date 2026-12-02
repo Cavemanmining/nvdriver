@@ -18,7 +18,7 @@ CE_UPDATE_PCE_LCE_MAPPINGS_V2, which nvdriver still does not send. Known gap, no
 RM_ENGINE_TYPE, which equals NV2080_ENGINE_TYPE only up to COPY9 (NVDEC0 is 0x1d vs 0x13), so NVDEC / NVENC channels
 would get no token.
 
-State before: GSP-RM 580.178.04 boots on a GTX 1660 SUPER (TU116, `0000:04:00.0`, AIBench) and `nvidia-smi` lists it;
+State before: GSP-RM 580.178.04 boots on a GTX 1660 SUPER (TU116) and `nvidia-smi` lists it;
 CUDA failed with `RM_ALLOC class=0xa06c status=0x56` (logs: `~/research/nvdriver_1660/runT3/` on the Jarvis box).
 
 Root cause: `src/nvidia/src/rmapi/gpu.rs` `Objects::construct` kept a GSP-RM placeholder only for Ampere
