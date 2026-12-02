@@ -389,16 +389,32 @@ impl Ga10xGpu {
         self.device_info()?;
         if self.turing {
             self.ce_class_db();
+            let valid = self
+                .runlist_valid
+                .iter()
+                .enumerate()
+                .fold(0u64, |m, (i, &v)| m | u64::from(v) << i);
+            // a copy engine without a runlist has no work-submit token: not offered to clients
+            self.mem.ce_stubbed = nv_rs_core::gpu::gsp_split_turing::stubbed_without_runlist(
+                self.mem.ce_stubbed,
+                &self.mem.info.engine_caps,
+                valid,
+            );
             ga10x_gsp::note(
                 self.pci,
                 b"tu: runlists COPY0, COPY1, COPY4; valid mask of engine types 0..63\0",
                 u64::from(self.runlist[9]),
                 u64::from(self.runlist[0xa]),
                 u64::from(self.runlist[0xd]),
-                self.runlist_valid
-                    .iter()
-                    .enumerate()
-                    .fold(0u64, |m, (i, &v)| m | u64::from(v) << i),
+                valid,
+            );
+            ga10x_gsp::note(
+                self.pci,
+                b"tu: copy engines not exposed (stubbed or without a runlist), mask\0",
+                u64::from(self.mem.ce_stubbed),
+                0,
+                0,
+                0,
             );
         }
         // events are an optimization (libcuda falls back to its own timeouts): a failure only turns them off

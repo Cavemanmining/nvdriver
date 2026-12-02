@@ -6,6 +6,18 @@ file is the current entry point; go to the history file for detail on any item.
 
 ## 0a. Turing TU116 on the GA10x path: CUDA objects (2026-12-02, branch `turing-tu116`, NOT yet run on hardware)
 
+Review round (commit `review: ...` on top): (1) FB_GET_INFO_V2 HEAP_FREE on a Turing now leaves out everything
+above the clients' range `[heap_base, client_last]` (the whole 512 MiB kernel-side area counts as used; idle
+`nvidia-smi` shows about 0.5 GiB used, and a client is never told memory is free that it cannot get); (2) a copy
+engine of `engineCaps` without a runlist in GSP-RM's device info table is hidden like a stubbed one
+(`gsp_split_turing::stubbed_without_runlist`; dmesg `tu: copy engines not exposed`). Checked against 580.178.04 and
+left as is: ChIDs are global on Turing and Ampere (`bUsePerRunlistChram` false, `g_kernel_fifo_nvoc.c:226-236`);
+usermode window BAR0 0xbb0000, doorbell +0x90 (`dev_vm.h:27-28, 229`); stock does send CE_UPDATE_CLASS_DB on a TU116
+(`kceStateLoad_GP100` -> `kceTopLevelPceLceMappingsUpdate_IMPL`, `kernel_ce.c:721`), followed by
+CE_UPDATE_PCE_LCE_MAPPINGS_V2, which nvdriver still does not send. Known gap, not CUDA: `runlist[]` is indexed by
+RM_ENGINE_TYPE, which equals NV2080_ENGINE_TYPE only up to COPY9 (NVDEC0 is 0x1d vs 0x13), so NVDEC / NVENC channels
+would get no token.
+
 State before: GSP-RM 580.178.04 boots on a GTX 1660 SUPER (TU116, `0000:04:00.0`, AIBench) and `nvidia-smi` lists it;
 CUDA failed with `RM_ALLOC class=0xa06c status=0x56` (logs: `~/research/nvdriver_1660/runT3/` on the Jarvis box).
 

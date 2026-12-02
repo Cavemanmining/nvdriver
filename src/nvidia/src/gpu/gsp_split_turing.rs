@@ -110,6 +110,27 @@ pub const fn engine_exposed(caps: &[u32; 3], stubbed_ce_mask: u32, t: u32) -> bo
     caps[(t / 32) as usize] >> (t % 32) & 1 != 0
 }
 
+/// `stubbedCeMask` with the copy engines of `engineCaps` that GSP-RM's device info table gave no runlist added
+/// (`runlist_valid`: bit t for `RM_ENGINE_TYPE` t, COPY0..9 = 9..18 as `NV2080_ENGINE_TYPE`): a channel on such an
+/// engine has no work-submit token (`kfifoGenerateWorkSubmitToken_TU102`, `kernel_fifo_tu102.c:108-113`: a channel
+/// without a runlist is NV_ERR_INVALID_STATE), so the engine is not offered to clients.
+pub const fn stubbed_without_runlist(
+    stubbed_ce_mask: u32,
+    caps: &[u32; 3],
+    runlist_valid: u64,
+) -> u32 {
+    let mut mask = stubbed_ce_mask;
+    let mut i = 0;
+    while i < ENGINE_COPIES {
+        let t = ENGINE_COPY0 + i;
+        if caps[0] >> t & 1 != 0 && runlist_valid >> t & 1 == 0 {
+            mask |= 1 << i;
+        }
+        i += 1;
+    }
+    mask
+}
+
 fn word(b: &[u8], off: usize) -> Option<u32> {
     Some(u32::from_le_bytes(b.get(off..off + 4)?.try_into().ok()?))
 }
@@ -275,6 +296,37 @@ mod tests {
         assert!(engine_exposed(&caps, stubbed, 1));
         // SEC2 in the caps is still not exposed
         assert!(!engine_exposed(&[0, 1 << 6, 0], 0, 0x26));
+    }
+
+    #[test]
+    fn copy_engines_without_a_runlist_are_not_exposed() {
+        let caps = [0x0808_3e02u32, 0, 0];
+        // every copy engine of the caps has a runlist: nothing added
+        assert_eq!(stubbed_without_runlist(0, &caps, 0x3e02), 0);
+        assert_eq!(stubbed_without_runlist(0b1_0000, &caps, 0x3e02), 0b1_0000);
+        // only GR0, COPY2 and COPY3 with a runlist: COPY0, COPY1 and COPY4 go
+        let m = stubbed_without_runlist(0, &caps, 1 << 1 | 1 << 11 | 1 << 12);
+        assert_eq!(m, 0b1_0011);
+        assert!(!engine_exposed(&caps, m, 9));
+        assert!(engine_exposed(&caps, m, 11));
+        assert!(engine_exposed(&caps, m, 1));
+        // an engine that is not in the caps is not marked
+        assert_eq!(
+            stubbed_without_runlist(0, &[0x0000_0e02, 0, 0], 1 << 1),
+            0b111
+        );
+    }
+
+    #[test]
+    fn fb_info_free_leaves_out_the_kernel_side_area() {
+        // runT3: heap [0x1aa0000, 0x173e6ffff], clients get [heap base, 0x153dfffff]; the rest (the 512 MiB
+        // kernel-side area and the tail above it) counts as used, so HEAP_FREE is what a client can still get
+        let (base, limit, client_last) = (0x1aa_0000u64, 0x1_73e6_ffffu64, 0x1_53df_ffffu64);
+        let (heap, free) = kernel_heap_kib(base, limit, limit - client_last);
+        assert_eq!(u64::from(free) << 10, client_last + 1 - base);
+        assert_eq!(u64::from(heap - free) << 10, limit - client_last);
+        let (_, free) = kernel_heap_kib(base, limit, (limit - client_last) + (4403 << 20));
+        assert_eq!(u64::from(free) << 10, client_last + 1 - base - (4403 << 20));
     }
 
     #[test]

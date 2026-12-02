@@ -581,8 +581,10 @@ pub(crate) fn pre(
         // NV2080_CTRL_CMD_FB_GET_INFO_V2: HEAP_SIZE and HEAP_FREE are the kernel side's allocator's
         // (`_kmemsysGetFbInfos`, `kern_mem_sys_ctrl.c:451, 526`: PMA total / free), not GSP-RM's own heap
         let info = g.mem.info;
+        // in use: the clients' video memory and everything above their range [heap_base, client_last] (the
+        // kernel-side area whole: a client cannot get its free part), so HEAP_FREE is what a client can still get
         let used = unsafe { crate::rmapi_node::video_allocated_bytes(g.gpu_id) }
-            .saturating_add(g.mem.int_used);
+            .saturating_add(info.heap_limit.saturating_sub(g.mem.client_last));
         let (heap, free) = nv_rs_core::gpu::gsp_split_turing::kernel_heap_kib(
             info.heap_base,
             info.heap_limit,
