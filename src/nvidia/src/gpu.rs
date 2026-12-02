@@ -81,6 +81,7 @@ pub mod gsp_rpc;
 pub mod gsp_sequencer;
 pub mod gsp_transport;
 pub mod gsp_ucode;
+pub mod tu102_falcon;
 pub mod gv100_ce_scrub;
 pub mod gv100_irq_service;
 pub mod gv100_p0_boost;

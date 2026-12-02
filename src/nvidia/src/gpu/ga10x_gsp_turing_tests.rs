@@ -168,3 +168,96 @@ fn fwsec_v2_from_a_real_tu116_rom_when_given() {
     let off = patch_fwsec_dmem(&mut dmem, f.interface, FWSEC_CMD_FRTS, 0x1_7fd0_0000, 0x10_0000).unwrap();
     std::println!("FRTS command at DMEM {off:#x}");
 }
+
+/// A minimal `nvfw_bin_hdr` + `nvfw_hs_header_v2` + `nvfw_hs_load_header_v2` Booter with the TU116 580.178.04
+/// Booter Load layout (os code 0x100 at 0, app 0x8300 at 0x100, data 0x6200 at 0x8400, patch location 0x8600,
+/// one 16-byte signature); synthetic contents.
+fn tu_booter(sig_count: u32, os_code_off: u32, app_off: u32) -> Vec<u8> {
+    let data_off = 0x400usize;
+    let image_len = 0xe600usize;
+    let mut b = vec![0u8; data_off + image_len];
+    let hs = 0x40usize;
+    let lh = 0x100usize;
+    let ptr = 0x200usize; // indirect values
+    wr32(&mut b, 0, 0x10de).unwrap();
+    wr32(&mut b, 12, hs as u32).unwrap();
+    wr32(&mut b, 16, data_off as u32).unwrap();
+    wr32(&mut b, 20, image_len as u32).unwrap();
+    let sig_size = 16u32;
+    wr32(&mut b, hs, 0x300).unwrap(); // sig_prod_offset
+    wr32(&mut b, hs + 4, sig_size * sig_count).unwrap(); // sig_prod_size
+    wr32(&mut b, hs + 8, ptr as u32).unwrap(); // -> patch_loc
+    wr32(&mut b, hs + 12, ptr as u32 + 4).unwrap(); // -> patch_sig
+    wr32(&mut b, hs + 16, ptr as u32 + 8).unwrap(); // meta (fuse_ver, engine, ucode)
+    wr32(&mut b, hs + 24, ptr as u32 + 20).unwrap(); // -> num_sig
+    wr32(&mut b, hs + 28, lh as u32).unwrap();
+    wr32(&mut b, ptr, 0x8600).unwrap(); // patch_loc (image offset)
+    wr32(&mut b, ptr + 4, 0).unwrap(); // patch_sig
+    wr32(&mut b, ptr + 8, 0).unwrap(); // fuse_ver
+    wr32(&mut b, ptr + 12, 1).unwrap(); // engine SEC2
+    wr32(&mut b, ptr + 16, 0xd).unwrap(); // ucode id
+    wr32(&mut b, ptr + 20, sig_count).unwrap();
+    for i in 0..sig_count {
+        for j in 0..4 {
+            wr32(&mut b, 0x300 + (i * 16 + j * 4) as usize, 0x5150_0000 | (i << 8) | j).unwrap();
+        }
+    }
+    let lhw = [os_code_off, 0x100, 0x8400, 0x6200, 1, app_off, 0x8300];
+    for (i, w) in lhw.iter().enumerate() {
+        wr32(&mut b, lh + 4 * i, *w).unwrap();
+    }
+    b
+}
+
+#[test]
+fn turing_booter_boots_direct_with_signature_index_from_fuse_version_zero() {
+    let t = parse_booter_tu102(&tu_booter(1, 0, 0x100)).unwrap();
+    assert_eq!(t.tu.kind, TU_BOOT_DIRECT);
+    assert_eq!((t.tu.imem_ns_pa, t.tu.imem_ns_size), (0, 0x100));
+    assert_eq!((t.tu.imem_sec_pa, t.tu.imem_sec_size), (0x100, 0x8300));
+    assert_eq!((t.tu.data_offset, t.tu.dmem_pa, t.tu.dmem_size), (0x8400, 0, 0x6200));
+    assert_eq!(t.booter.ucode.sig_base_img, 0x8600);
+    assert_eq!(t.booter.ucode.dmem_sign, 0x200);
+    assert_eq!(t.sig_index, 0);
+    // more signatures: numSigs - 1 - fuseVersion(0)
+    assert_eq!(parse_booter_tu102(&tu_booter(3, 0, 0x100)).unwrap().sig_index, 2);
+    assert_eq!(tu_booter_signature_index(0), Err(Error::BadLayout));
+    // layouts where IMEM placement would differ between NVIDIA and nouveau are refused
+    assert!(parse_booter_tu102(&tu_booter(1, 0x100, 0x200)).is_err());
+    assert!(parse_booter_tu102(&tu_booter(1, 0, 0x200)).is_err());
+}
+
+#[test]
+fn turing_booters_from_files_when_given() {
+    let Ok(dir) = std::env::var("NVD_TU116_BOOTER_DIR") else {
+        std::println!("NVD_TU116_BOOTER_DIR unset: skipped");
+        return;
+    };
+    for n in ["booter_load-580.bin", "booter_unload-580.bin"] {
+        let b = std::fs::read(std::format!("{dir}/{n}")).unwrap();
+        let t = parse_booter_tu102(&b).unwrap();
+        std::println!("{n}: {:#x?} sig_index {} of {}", t.tu, t.sig_index, t.booter.ucode.sig_count);
+    }
+}
+
+#[test]
+fn turing_wpr_heap_is_libos2() {
+    // 6 GiB: 8 + 1 + 96 = 105 MiB (GA102 sizing would give 127)
+    assert_eq!(wpr_heap_tu102(6 << 30), 105 << 20);
+    // 4 GiB TU117: 8 + 1 + 96
+    assert_eq!(wpr_heap_tu102(4 << 30), 105 << 20);
+    // 24 GiB TU102: 8 + 3 + 96 (96 KiB x 24 = 2.25 MiB -> 3)
+    assert_eq!(wpr_heap_tu102(24 << 30), 107 << 20);
+    let mut l = fb_layout(6144, 0).unwrap();
+    l.place_wpr2_with_heap(0x1000, 30_469_792, wpr_heap_tu102(l.fb_size)).unwrap();
+    assert_eq!(l.heap_size % (1 << 20), 0);
+    assert!(l.heap_size >= 105 << 20);
+    assert_eq!(l.wpr2_addr % (1 << 20), 0);
+    assert_eq!(l.nonwpr_addr + l.nonwpr_size, l.wpr2_addr);
+    // GA102 sizing unchanged through the refactor
+    let mut g = fb_layout(6144, 0).unwrap();
+    let mut h = g;
+    g.place_wpr2(0x1000, 30_469_792).unwrap();
+    h.place_wpr2_with_heap(0x1000, 30_469_792, 127 << 20).unwrap();
+    assert_eq!(g, h);
+}
