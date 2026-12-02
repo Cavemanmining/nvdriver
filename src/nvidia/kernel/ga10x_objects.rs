@@ -835,7 +835,11 @@ fn golden_run(
     // GSP-RM reported, in the same order, the priv access map (id 10) not mapped as there
     #[allow(non_snake_case)]
     let GVA: [u64; 9] = if g.turing {
+        // the buffers' engine-context ids (GRAPHICS 0, PATCH 0x10, BUNDLE_CB 0x11, PAGEPOOL 0x12, ATTRIBUTE_CB 0x13,
+        // RTV_CB 0x14, FECS_EVENT 0x17, PRIV_ACCESS_MAP 0x18 twice), for their alignment
+        const ENG: [usize; 9] = [0, 0x10, 0x11, 0x12, 0x13, 0x14, 0x17, 0x18, 0x18];
         let mut sizes = [0u64; 9];
+        let mut aligns = [0u64; 9];
         let mut mapped = [true; 9];
         for i in 0..9 {
             sizes[i] = match GID[i] {
@@ -843,9 +847,18 @@ fn golden_run(
                 2 => ctx_size[2],
                 id => g.gr_global_size[id as usize],
             };
+            aligns[i] = u64::from(g.gr_align[ENG[i]]);
             mapped[i] = GID[i] != 10;
         }
-        let va = nv_rs_core::gpu::gsp_split_turing::golden_vas(&sizes, &mapped);
+        let va = nv_rs_core::gpu::gsp_split_turing::golden_vas(&sizes, &aligns, &mapped);
+        ga10x_gsp::note(
+            g.pci,
+            b"tu: golden alignments: main, bundle CB, pagepool, attribute CB\0",
+            aligns[0],
+            aligns[2],
+            aligns[3],
+            aligns[4],
+        );
         ga10x_gsp::note(
             g.pci,
             b"tu: golden sizes: main, patch, bundle CB, pagepool\0",

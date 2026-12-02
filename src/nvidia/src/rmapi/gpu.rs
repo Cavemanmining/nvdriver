@@ -4875,11 +4875,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
             }
         }
-        // The same on a Turing GPU, with its own classes (`gpuGetEngClassDescriptorList_TU116`: TURING_CHANNEL_GPFIFO_A
-        // 0xc46f, TURING_A 0xc597, TURING_COMPUTE_A 0xc5c0, TURING_DMA_COPY_A 0xc5b5). Without this the native
-        // constructors run, and with no native engine on a GSP-RM GPU the channel group is NOT_SUPPORTED
-        // (`channel::Table::group_alloc`): CUDA's first KEPLER_CHANNEL_GROUP_A fails.
-        if crate::gpu::gsp_split_turing::is_gsp_object_class(object.class) {
+        // The same on a Turing GPU (events below those objects included), with its own classes
+        // (`gpuGetEngClassDescriptorList_TU116`: TURING_CHANNEL_GPFIFO_A 0xc46f, TURING_A 0xc597, TURING_COMPUTE_A
+        // 0xc5c0, TURING_DMA_COPY_A 0xc5b5). Without this the native constructors run, and with no native engine on
+        // a GSP-RM GPU the channel group is NOT_SUPPORTED (`channel::Table::group_alloc`): CUDA's first
+        // KEPLER_CHANNEL_GROUP_A fails.
+        if crate::gpu::gsp_split_turing::is_gsp_object_class(object.class)
+            || (object.class == 0x79
+                && self
+                    .classes
+                    .find(object.client, object.parent)
+                    .is_some_and(|p| matches!(p.kind, Kind::BinaryApi)))
+        {
             if let Some(d) = self.classes.ancestor_device(object.client, object.parent) {
                 if self.gpus.facts_mut(d.gpu_id).is_some_and(|f| f.is_turing()) {
                     return self.child(object, Kind::BinaryApi);

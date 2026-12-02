@@ -3359,6 +3359,9 @@ fn turing_gsp_objects_get_placeholders_and_other_gpus_keep_their_constructors() 
         (node, device)
     };
     let zeros = [0u8; 0x200];
+    // NV0005_ALLOC_PARAMETERS of an event on an object of the caller's own client (hParentClient)
+    let mut event_params = [0u8; 0x200];
+    event_params[0..4].copy_from_slice(&0xc1d0_0000u32.to_le_bytes());
 
     let (mut node, device) = devices(tu116(0));
     assert!(node
@@ -3382,6 +3385,13 @@ fn turing_gsp_objects_get_placeholders_and_other_gpus_keep_their_constructors() 
             .find(0xc1d0_0000, handle)
             .is_some_and(|e| e.kind == Kind::BinaryApi));
     }
+    // an event below a GSP-RM object is GSP-RM's too (gsp_route.rs forwards it): a placeholder, as on a GA102
+    let (st, event) = alloc(&mut node, &who, channel, 0x79, &event_params);
+    assert_eq!(st, 0, "NV01_EVENT_OS_EVENT under a Turing channel");
+    assert!(node
+        .classes
+        .find(0xc1d0_0000, event)
+        .is_some_and(|e| e.kind == Kind::BinaryApi));
     // the usermode window stays the kernel side's own register window (NV_VIRTUAL_FUNCTION + 0x30000)
     let (st, _) = alloc(&mut node, &who, device, 0xc461, &zeros);
     assert_ne!(st, status::NOT_SUPPORTED.0);
@@ -3413,6 +3423,12 @@ fn turing_gsp_objects_get_placeholders_and_other_gpus_keep_their_constructors() 
     assert!(node
         .classes
         .find(0xc1d0_0000, channel)
+        .is_some_and(|e| e.kind == Kind::BinaryApi));
+    let (st, event) = alloc(&mut node, &who, channel, 0x79, &event_params);
+    assert_eq!(st, 0);
+    assert!(node
+        .classes
+        .find(0xc1d0_0000, event)
         .is_some_and(|e| e.kind == Kind::BinaryApi));
     let (_, turing_channel) = alloc(&mut node, &who, group, 0xc46f, &zeros);
     assert!(!node

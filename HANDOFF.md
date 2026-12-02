@@ -35,14 +35,25 @@ BAR0 0xbb0000, `kern_gpu_tu102.c:271-289`), the work-submit token (`RUNLIST_ID <
 (`kchangrpAllocFaultMethodBuffers_GV100`).
 
 Unload: `rmmod nvidia_rs` is refused while a GPU that had its first open is still bound. The runtime kthread
-(`gpu_owner.c` `runtime_kthread_fn` -> `nv_rs_gpu_first_open`) stays parked in `nv_rs_runtime_park` until
-`nv_rs_gpu_owner_runtime_stop` (PCI remove / shutdown / suspend), and holds the module reference of its GPU lease for
-that time. This is the design for every GPU, not a Turing leak: unbind first
+(`gpu_owner.c` `runtime_kthread_fn` -> `adapter_start.rs` `nv_rs_gpu_first_open`) takes a GPU lease
+(`gpu_registry::acquire` -> `GpuLease::acquire_pinned`, which takes a module reference) and keeps it while it is
+parked in `nv_rs_runtime_park`, until `nv_rs_gpu_owner_runtime_stop` (PCI remove / shutdown / suspend). That is the
+design for every GPU, not a Turing leak and not tied to a failed allocation; the project's own tools unbind first
+(`tools/vm/run_vfio_guest.py:147-149`, `tools/dual_gpu_parity.py:130-133`). Unbind
 (`echo <bdf> > /sys/bus/pci/drivers/nvidia_rs/unbind`), then `rmmod`.
 
-Open (need the next hardware run): the FB accounting fix rests on the reading that GSP-RM answered HEAP_* from its
-own heap; 64 subcontexts is assumed, not read from GR info; the built-in UVM has not run on a Turing.
-`tools/validate_all.sh` was not run (its last step loads the module); host tests 1000 passed / 0 failed.
+Open, to be settled by the next hardware run (none of this has run on a GPU):
+- FB accounting: the fix rests on the reading that GSP-RM answered HEAP_SIZE / HEAP_FREE from its own heap
+  (5938 MiB "used" at idle); the arithmetic that gives 5938 was not reproduced.
+- 64 subcontexts (main context buffer + 64 header pages) is assumed for a TU1xx, not read from GR info.
+- `NV2080_CTRL_CMD_CE_UPDATE_CLASS_DB` has never been sent to this firmware by nvdriver (NVIDIA's kernel side sends
+  it at every load); a refusal only leaves every copy engine of `engineCaps` exposed.
+- The golden VA layout (sequential, 64 KiB or the buffer's reported alignment) is new; the RTX 3090 VAs were observed
+  ones. The sizes, alignments and VAs are logged (`tu: golden ...`).
+- The native placeholder gate keys on PMC_BOOT_0 (as the Ampere one does), not on the GA10x path being active: with
+  `ga10x_gsp=0` a Turing gets dead placeholders instead of NOT_SUPPORTED.
+- The built-in UVM has never run on a Turing (fault buffer, channel registration, CE use).
+- `tools/validate_all.sh` was not run (its last step loads the module); host tests 1000 passed / 0 failed.
 
 ## 0. Latest status (2026-12-01 19:46 UTC)
 

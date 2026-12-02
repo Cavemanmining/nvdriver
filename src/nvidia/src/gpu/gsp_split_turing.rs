@@ -70,17 +70,27 @@ pub const fn ctx_sizes(main: u32, pm: u32, patch: u32) -> Option<[u64; 3]> {
     Some([main, pm, patch as u64])
 }
 
-/// VAs for the golden channel's buffers: each buffer with a size and `mapped` gets the next 64 KiB-aligned VA from
-/// [`GOLDEN_VA_BASE`]; the others 0. (The Ampere path uses the VAs seen on an RTX 3090, which assume its sizes.)
-pub fn golden_vas<const N: usize>(sizes: &[u64; N], mapped: &[bool; N]) -> [u64; N] {
+/// VAs for the golden channel's buffers: each buffer with a size and `mapped` gets the next VA from
+/// [`GOLDEN_VA_BASE`] aligned to 64 KiB or to the buffer's own alignment (GSP-RM's context buffer info, rounded up
+/// to a power of two) when that is larger; the others 0. (The Ampere path uses the VAs seen on an RTX 3090, which
+/// assume its sizes.)
+pub fn golden_vas<const N: usize>(
+    sizes: &[u64; N],
+    aligns: &[u64; N],
+    mapped: &[bool; N],
+) -> [u64; N] {
     let mut va = [0u64; N];
     let mut next = GOLDEN_VA_BASE;
     for i in 0..N {
         if sizes[i] == 0 || !mapped[i] {
             continue;
         }
+        // an alignment GSP-RM did not report (0, or its "none" 0xffffffff) counts as none
+        let align = if aligns[i] > 1 << 30 { 0 } else { aligns[i] };
+        let align = align.max(0x1_0000).next_power_of_two();
+        next = (next + align - 1) & !(align - 1);
         va[i] = next;
-        next += (sizes[i] + 0xffff) & !0xffff;
+        next += sizes[i];
     }
     va
 }
@@ -201,9 +211,27 @@ mod tests {
             0x8_0000,
         ];
         let mapped = [true, true, true, true, true, true, true, false, true];
-        let va = golden_vas(&sizes, &mapped);
+        // the attribute CB wants 2 MiB, one buffer reports none (0xffffffff), one an odd value
+        let aligns = [
+            0x1000u64,
+            0x1000,
+            0,
+            0x1000,
+            0x20_0000,
+            0xffff_ffff,
+            0x3000,
+            0x1000,
+            0x1000,
+        ];
+        let va = golden_vas(&sizes, &aligns, &mapped);
         assert_eq!(va[0], GOLDEN_VA_BASE);
         assert_eq!(va[7], 0);
+        assert_eq!(
+            va[4] & 0x1f_ffff,
+            0,
+            "the attribute CB at its 2 MiB alignment"
+        );
+        assert!(va[4] >= va[3] + sizes[3]);
         let mut spans: [(u64, u64); 9] = [(0, 0); 9];
         for i in 0..9 {
             spans[i] = (va[i], va[i] + sizes[i]);
@@ -223,7 +251,7 @@ mod tests {
             }
         }
         // a buffer GSP-RM did not report gets no VA
-        let va = golden_vas(&[0x1000, 0, 0x1000], &[true, true, true]);
+        let va = golden_vas(&[0x1000, 0, 0x1000], &[0; 3], &[true, true, true]);
         assert_eq!(va, [GOLDEN_VA_BASE, 0, GOLDEN_VA_BASE + 0x1_0000]);
     }
 

@@ -90,12 +90,43 @@ fn trace(what: &'static [u8], a: u32, b: u32, c: u32, d: u32) {
     }
 }
 
-/// A refused allocation or control on the GA10x path, always in the kernel log (the first `REFUSAL_LINES`; a CUDA
-/// run that fails repeats its refusals): what was refused and why is what the next hardware run needs.
+/// A refused allocation or control on the GA10x path, always in the kernel log (`REFUSAL_LINES` lines at most, each
+/// refusal `REFUSAL_REPEATS` times): what was refused and why is what the next hardware run needs.
 const REFUSAL_LINES: u32 = 512;
 static REFUSALS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// The same refusal (class or command `a` with status `b`) is logged `REFUSAL_REPEATS` times: `nvidia-smi` repeats
+/// its InfoROM probes at every run and must not use the lines up before a CUDA run. Keys of the first
+/// `REFUSAL_KEYS` different refusals; later ones only have the total.
+const REFUSAL_REPEATS: u32 = 4;
+const REFUSAL_KEYS: usize = 64;
+#[allow(clippy::declare_interior_mutable_const)]
+const NO_KEY: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[allow(clippy::declare_interior_mutable_const)]
+const NO_COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static REFUSAL_KEY: [core::sync::atomic::AtomicU64; REFUSAL_KEYS] = [NO_KEY; REFUSAL_KEYS];
+static REFUSAL_COUNT: [core::sync::atomic::AtomicU32; REFUSAL_KEYS] = [NO_COUNT; REFUSAL_KEYS];
+
+/// Whether this occurrence of refusal `(a, b)` is still to be logged. Callers hold the RM API node's lock.
+fn refusal_wanted(a: u32, b: u32) -> bool {
+    use core::sync::atomic::Ordering::Relaxed;
+    // bit 63 keeps a key apart from the empty slot
+    let key = 1u64 << 63 | u64::from(a) << 31 | u64::from(b & 0x7fff_ffff);
+    for i in 0..REFUSAL_KEYS {
+        let k = REFUSAL_KEY[i].load(Relaxed);
+        if k == 0 {
+            REFUSAL_KEY[i].store(key, Relaxed);
+        } else if k != key {
+            continue;
+        }
+        return REFUSAL_COUNT[i].fetch_add(1, Relaxed) < REFUSAL_REPEATS;
+    }
+    true
+}
 
 fn refused(g: Option<&Ga10xGpu>, what: &'static [u8], a: u32, b: u32, c: u32, d: u32) {
+    if !refusal_wanted(a, b) {
+        return;
+    }
     let n = REFUSALS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     if n > REFUSAL_LINES {
         return;
