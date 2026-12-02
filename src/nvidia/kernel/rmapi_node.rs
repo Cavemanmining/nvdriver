@@ -229,6 +229,19 @@ pub(crate) unsafe fn ga10x_facts(gpu_id: u32, base: u64, last: u64, uuid: Option
     }
 }
 
+/// Bytes of `gpu_id`'s user video memory nvdriver's allocator has handed out (the kernel side's heap use, for
+/// `NV2080_CTRL_CMD_FB_GET_INFO_V2` of a GPU run by GSP-RM). The caller holds the RM API node's lock.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn video_allocated_bytes(gpu_id: u32) -> u64 {
+    unsafe {
+        let node_ptr = RMAPI_NODE_PTR;
+        if node_ptr.is_null() {
+            return 0;
+        }
+        (*node_ptr).classes.memory.video_allocated_bytes(gpu_id)
+    }
+}
+
 /// Bytes of a GV100's video memory its BAR1 identity window maps from VRAM 0 (bar1_bringup's first 2 GiB - 2 MiB,
 /// or what `extend_bar1_identity_map` extended it to); 0 without a window.
 #[cfg(not(nv_rs_edu_guest))]

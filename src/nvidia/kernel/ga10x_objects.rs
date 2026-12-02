@@ -31,37 +31,26 @@ const CHID_MIN: usize = 8;
 
 /// GR context buffers a channel group gets at its first GR object (PROMOTE_CTX MAIN, PM, PATCH).
 /// Ampere/Ada default `[0x19_6000, 0x1_1b00, 0x5000]`; scaled cleanly for Hopper/Blackwell.
-const CTX_SIZE: [u64; 3] = [0x19_6000, 0x1_1b00, 0x5000];
+pub(crate) const CTX_SIZE: [u64; 3] = [0x19_6000, 0x1_1b00, 0x5000];
 
-/// Returns the GPFIFO channel class for the active GSP-RM architecture family.
-#[allow(dead_code)]
-pub(crate) const fn channel_class_for_family(
-    family: nv_rs_core::gpu::chip_arch::ArchFamily,
-) -> u32 {
-    use nv_rs_core::gpu::chip_arch::ArchFamily;
-    match family {
-        ArchFamily::Turing => 0xc46f,
-        ArchFamily::Ampere | ArchFamily::Ada => 0xc56f,
-        ArchFamily::Hopper => 0xc86f,
-        ArchFamily::Blackwell1 | ArchFamily::Blackwell2 | ArchFamily::Rubin => 0xc96f,
-        _ => 0xc56f,
+/// The GPFIFO channel class GSP-RM gets for a client's channel and the golden channel: the GPU's largest GPFIFO
+/// class (`kfifoGetChannelClassId_IMPL`, `kernel_fifo.c:3449`): `TURING_CHANNEL_GPFIFO_A` on a TU1xx, else
+/// `AMPERE_CHANNEL_GPFIFO_A`.
+fn channel_class(g: &Ga10xGpu) -> u32 {
+    if g.turing {
+        nv_rs_core::gpu::gsp_split_turing::CHANNEL_CLASS
+    } else {
+        0xc56f
     }
 }
 
-/// Returns `(main, pm, patch)` GR context buffer sizes for a GSP-RM architecture family.
-#[allow(dead_code)]
-pub(crate) const fn ctx_sizes_for_family(
-    family: nv_rs_core::gpu::chip_arch::ArchFamily,
-) -> [u64; 3] {
-    use nv_rs_core::gpu::chip_arch::ArchFamily;
-    match family {
-        ArchFamily::Turing => [0x18_0000, 0x1_0000, 0x5000],
-        ArchFamily::Ampere | ArchFamily::Ada => CTX_SIZE,
-        ArchFamily::Hopper => [0x24_0000, 0x2_0000, 0x8000],
-        ArchFamily::Blackwell1 | ArchFamily::Blackwell2 | ArchFamily::Rubin => {
-            [0x28_0000, 0x2_0000, 0x8000]
-        }
-        _ => CTX_SIZE,
+/// The golden context's object (`kgraphicsCreateGoldenImageChannel_IMPL`, `kernel_graphics.c:2504-2520`): the GPU's
+/// 3D class, `TURING_A` on a TU1xx, else `AMPERE_B`.
+fn golden_class(g: &Ga10xGpu) -> u32 {
+    if g.turing {
+        nv_rs_core::gpu::gsp_split_turing::GR_3D_CLASS
+    } else {
+        0xc797
     }
 }
 
@@ -366,7 +355,7 @@ fn tsg_release(g: &mut Ga10xGpu, i: usize) {
     }
     if t.ctx_promoted {
         for k in 0..3 {
-            g.mem.free(t.ctx[k], CTX_SIZE[k]);
+            g.mem.free(t.ctx[k], g.ctx_size[k]);
         }
     }
     let t = &mut g.objs.tsg[i];
@@ -428,10 +417,26 @@ pub(crate) fn tsg_alloc(
     let st = g.rm_control(ic, is, 0x2080_2a08, &mut size)?;
     let size = u32::from_le_bytes(size);
     if st != 0 || size == 0 || size > 0x4_0000 {
+        ga10x_gsp::error(
+            g.pci,
+            b"channel group refused: CE_GET_FAULT_METHOD_BUFFER_SIZE 0x20802a08 (status, size, group)\0",
+            u64::from(st),
+            u64::from(size),
+            u64::from(object),
+            0,
+        );
         return Ok(if st != 0 { st } else { ST_INVALID_STATE });
     }
     let st = g.rm_alloc(client, parent, object, 0xa06c, params)?;
     if st != 0 {
+        ga10x_gsp::error(
+            g.pci,
+            b"channel group refused by GSP-RM: class 0xa06c (status, group, engineType, hVASpace)\0",
+            u64::from(st),
+            u64::from(object),
+            u64::from(fw::rd32(params, 12).unwrap_or(0)),
+            u64::from(fw::rd32(params, 8).unwrap_or(0)),
+        );
         return Ok(st);
     }
     let engine = if params.len() >= 16 {
@@ -475,6 +480,14 @@ pub(crate) fn tsg_alloc(
     match r {
         Ok(0) => Ok(0),
         other => {
+            ga10x_gsp::error(
+                g.pci,
+                b"channel group refused: method buffers / PROMOTE_FAULT_METHOD_BUFFERS 0xa06c010a (status, error, size)\0",
+                u64::from(other.unwrap_or(u32::MAX)),
+                other.err().unwrap_or(0) as u64,
+                u64::from(size),
+                0,
+            );
             // undo: GSP-RM's group goes, and its kernel-side memory only once GSP-RM freed it
             let freed = g.rm_free(client, parent, object);
             if freed == Ok(0) {
@@ -594,7 +607,8 @@ pub(crate) fn channel_alloc(
     let notifier = if err_pa != 0 { 3u32 } else { 1 };
     fw::wr32(p, 0xf4, u32::from(admin) | notifier << 2 | 1 << 4).map_err(e)?;
     fw::wr32(p, 0x128, unsafe { nv_rs_os_tgid() }).map_err(e)?;
-    let st = match g.rm_alloc(client, parent, object, 0xc56f, p) {
+    let class = channel_class(g);
+    let st = match g.rm_alloc(client, parent, object, class, p) {
         Ok(st) => st,
         Err(err) => {
             g.mem.free(inst, 0x1000);
@@ -602,6 +616,14 @@ pub(crate) fn channel_alloc(
         }
     };
     if st != 0 {
+        ga10x_gsp::error(
+            g.pci,
+            b"channel refused by GSP-RM (class, status, ChID, flags)\0",
+            u64::from(class),
+            u64::from(st),
+            u64::from(chid),
+            u64::from(flags),
+        );
         g.mem.free(inst, 0x1000);
         return Ok(st);
     }
@@ -683,8 +705,8 @@ fn golden(g: &mut Ga10xGpu) -> Result<(), i32> {
     if g.golden_done {
         return Ok(());
     }
-    let main = g.mem.alloc(CTX_SIZE[0], 0x1000);
-    let patch = g.mem.alloc(CTX_SIZE[2], 0x1000);
+    let main = g.mem.alloc(g.ctx_size[0], 0x1000);
+    let patch = g.mem.alloc(g.ctx_size[2], 0x1000);
     let inst = g.mem.alloc(0x1000, 0x1000);
     let userd = g.mem.alloc(0x1000, 0x1000);
     let chid = g.objs.free_chid(1).filter(|&c| c < CHID_MIN);
@@ -770,11 +792,8 @@ fn golden_release(g: &mut Ga10xGpu, t: GoldenTemps) {
     {
         vas_release(g, i);
     }
-    for (pa, sz) in t
-        .vid
-        .into_iter()
-        .zip([CTX_SIZE[0], CTX_SIZE[2], 0x1000, 0x1000])
-    {
+    let sizes = [g.ctx_size[0], g.ctx_size[2], 0x1000, 0x1000];
+    for (pa, sz) in t.vid.into_iter().zip(sizes) {
         if pa != 0 {
             g.mem.free(pa, sz);
         }
@@ -800,7 +819,7 @@ fn golden_run(
     // VAs as NVIDIA's kernel side used: main, patch, bundle CB, pagepool, attribute CB, RTV, FECS event, priv access
     // map (not mapped), unrestricted priv access map
     const GID: [u16; 9] = [0, 2, 3, 4, 5, 6, 9, 10, 11];
-    const GVA: [u64; 9] = [
+    const GVA_AMPERE: [u64; 9] = [
         0x1_2002_0000,
         0x1_201b_6000,
         0x1_201b_b000,
@@ -811,6 +830,50 @@ fn golden_run(
         0,
         0x1_201c_0000,
     ];
+    let ctx_size = g.ctx_size;
+    // A TU1xx has its own buffer sizes (the RTX 3090 VAs above assume Ampere's): the VAs are laid out from the sizes
+    // GSP-RM reported, in the same order, the priv access map (id 10) not mapped as there
+    #[allow(non_snake_case)]
+    let GVA: [u64; 9] = if g.turing {
+        let mut sizes = [0u64; 9];
+        let mut mapped = [true; 9];
+        for i in 0..9 {
+            sizes[i] = match GID[i] {
+                0 => ctx_size[0],
+                2 => ctx_size[2],
+                id => g.gr_global_size[id as usize],
+            };
+            mapped[i] = GID[i] != 10;
+        }
+        let va = nv_rs_core::gpu::gsp_split_turing::golden_vas(&sizes, &mapped);
+        ga10x_gsp::note(
+            g.pci,
+            b"tu: golden sizes: main, patch, bundle CB, pagepool\0",
+            sizes[0],
+            sizes[1],
+            sizes[2],
+            sizes[3],
+        );
+        ga10x_gsp::note(
+            g.pci,
+            b"tu: golden sizes: attribute CB, RTV CB, FECS event, priv access map\0",
+            sizes[4],
+            sizes[5],
+            sizes[6],
+            sizes[8],
+        );
+        ga10x_gsp::note(
+            g.pci,
+            b"tu: golden VAs: main, patch, attribute CB, unrestricted priv access map\0",
+            va[0],
+            va[1],
+            va[4],
+            va[8],
+        );
+        va
+    } else {
+        GVA_AMPERE
+    };
     let mut pb = crate::ga10x_mem::params(0x230)?;
     let fail = |g: &Ga10xGpu, what: &'static [u8], st: u32| {
         ga10x_gsp::error(g.pci, what, u64::from(st), 0, 0, 0);
@@ -851,8 +914,8 @@ fn golden_run(
             continue;
         }
         let (pa, sz, sys) = match GID[i] {
-            0 => (main, CTX_SIZE[0], false),
-            2 => (patch, CTX_SIZE[2], false),
+            0 => (main, ctx_size[0], false),
+            2 => (patch, ctx_size[2], false),
             id => (
                 g.gr_global_pa[id as usize],
                 g.gr_global_size[id as usize],
@@ -887,7 +950,8 @@ fn golden_run(
         fw::wr32(p, 0xf0, GOLD_GROUP).map_err(e)?;
         fw::wr32(p, 0xf4, 0x16).map_err(e)?; // PRIVILEGE KERNEL, notifiers NONE
         fw::wr32(p, 0x128, unsafe { nv_rs_os_tgid() }).map_err(e)?;
-        let st = g.rm_alloc(GOLD_CLIENT, GOLD_DEVICE, GOLD_CHAN, 0xc56f, p)?;
+        let class = channel_class(g);
+        let st = g.rm_alloc(GOLD_CLIENT, GOLD_DEVICE, GOLD_CHAN, class, p)?;
         ga10x_gsp::note(
             g.pci,
             b"golden: channel (chid, instance, root, status)\0",
@@ -912,8 +976,8 @@ fn golden_run(
         for i in 0..9 {
             let id = GID[i];
             let (pa, sz) = match id {
-                0 => (main, CTX_SIZE[0]),
-                2 => (patch, CTX_SIZE[2]),
+                0 => (main, ctx_size[0]),
+                2 => (patch, ctx_size[2]),
                 id => (g.gr_global_pa[id as usize], g.gr_global_size[id as usize]),
             };
             if pa == 0 {
@@ -946,12 +1010,13 @@ fn golden_run(
         }
     }
     // the 3D object: GSP-RM captures the golden context
-    let st = g.rm_alloc(GOLD_CLIENT, GOLD_CHAN, GOLD_GR, 0xc797, &mut [])?;
+    let class = golden_class(g);
+    let st = g.rm_alloc(GOLD_CLIENT, GOLD_CHAN, GOLD_GR, class, &mut [])?;
     ga10x_gsp::note(
         g.pci,
-        b"golden: AMPERE_B (status)\0",
+        b"golden: AMPERE_B (status; TU1xx: TURING_A; class)\0",
         u64::from(st),
-        0,
+        u64::from(class),
         0,
         0,
     );
@@ -992,6 +1057,7 @@ pub(crate) fn gr_object_alloc(
             });
         }
     }
+    let ctx_size = g.ctx_size;
     if !g.objs.tsg[t].ctx_promoted {
         // the parameter block is filled before the buffers are allocated, all but their addresses: after that the
         // only early returns free them
@@ -1021,7 +1087,7 @@ pub(crate) fn gr_object_alloc(
         fw::wr32(p, 0x28, n as u32).map_err(e)?;
         for k in 0..3 {
             let o = 0x30 + 0x20 * k;
-            fw::wr64(p, o + 0x10, CTX_SIZE[k]).map_err(e)?;
+            fw::wr64(p, o + 0x10, ctx_size[k]).map_err(e)?;
             fw::wr32(p, o + 0x18, 4).map_err(e)?; // physAttr as NVIDIA's kernel side sent it
             fw::wr16(p, o + 0x1c, k as u16).map_err(e)?; // MAIN, PM, PATCH
             fw::wr8(p, o + 0x1e, 1).map_err(e)?; // bInitialize
@@ -1029,13 +1095,13 @@ pub(crate) fn gr_object_alloc(
         }
         let mut pa = [0u64; 3];
         for k in 0..3 {
-            let a = g.mem.alloc(CTX_SIZE[k], 0x1000);
+            let a = g.mem.alloc(ctx_size[k], 0x1000);
             let placed = a.is_some_and(|a| fw::wr64(p, 0x30 + 0x20 * k, a).is_ok());
             if let Some(a) = a {
                 pa[k] = a;
             }
             if !placed {
-                for (a, sz) in pa.into_iter().zip(CTX_SIZE) {
+                for (a, sz) in pa.into_iter().zip(ctx_size) {
                     if a != 0 {
                         g.mem.free(a, sz);
                     }
@@ -1045,8 +1111,16 @@ pub(crate) fn gr_object_alloc(
         }
         let st = g.rm_control(client, subdevice, 0x2080_012b, p);
         if st != Ok(0) {
+            ga10x_gsp::error(
+                g.pci,
+                b"GR object refused: PROMOTE_CTX 0x2080012b of the group's buffers (status, error, class, buffers)\0",
+                u64::from(st.unwrap_or(u32::MAX)),
+                st.err().unwrap_or(0) as u64,
+                u64::from(class),
+                n as u64,
+            );
             for k in 0..3 {
-                g.mem.free(pa[k], CTX_SIZE[k]);
+                g.mem.free(pa[k], ctx_size[k]);
             }
             return st;
         }
@@ -1054,7 +1128,18 @@ pub(crate) fn gr_object_alloc(
         g.objs.tsg[t].ctx_promoted = true;
         g.objs.tsg[t].ctx = pa;
     }
-    g.rm_alloc(client, parent, object, class, params)
+    let st = g.rm_alloc(client, parent, object, class, params);
+    if st != Ok(0) {
+        ga10x_gsp::error(
+            g.pci,
+            b"GR object refused by GSP-RM (class, status, error, channel)\0",
+            u64::from(class),
+            u64::from(st.unwrap_or(u32::MAX)),
+            st.err().unwrap_or(0) as u64,
+            u64::from(parent),
+        );
+    }
+    st
 }
 
 // ---- channel queries and controls the kernel side answers ----
@@ -1190,12 +1275,13 @@ pub(crate) fn channel_info(
     } else {
         0
     };
+    let ctx_size = g.ctx_size;
     let mut k = 0usize;
     if tsg.ctx_promoted {
         for (id, sz) in [
-            (0u32, CTX_SIZE[0]),
-            (1, fw::align_up(CTX_SIZE[1], 0x1000)),
-            (2, CTX_SIZE[2]),
+            (0u32, ctx_size[0]),
+            (1, fw::align_up(ctx_size[1], 0x1000)),
+            (2, ctx_size[2]),
         ] {
             ids[k] = id;
             pa[k] = tsg.ctx[id as usize];

@@ -2236,7 +2236,7 @@ impl Ga10xGsp {
     }
     /// TU10x / TU11x: every Turing-only register path below is gated on this.
     #[inline]
-    fn is_turing(&self) -> bool {
+    pub(crate) fn is_turing(&self) -> bool {
         use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily;
         matches!(
             self.fw_family,

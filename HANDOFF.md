@@ -4,6 +4,46 @@ Written 2026-11-23 UTC for an agent taking over; updated **2026-11-24 07:00 UTC*
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
+## 0a. Turing TU116 on the GA10x path: CUDA objects (2026-12-02, branch `turing-tu116`, NOT yet run on hardware)
+
+State before: GSP-RM 580.178.04 boots on a GTX 1660 SUPER (TU116, `0000:04:00.0`, AIBench) and `nvidia-smi` lists it;
+CUDA failed with `RM_ALLOC class=0xa06c status=0x56` (logs: `~/research/nvdriver_1660/runT3/` on the Jarvis box).
+
+Root cause: `src/nvidia/src/rmapi/gpu.rs` `Objects::construct` kept a GSP-RM placeholder only for Ampere
+(`Facts::is_ga10x()`, architecture 0x170, classes 0xc56f / 0xc7c0 / 0xc7b5). A TU116 (architecture 0x160) fell through
+to the native `channel_group` constructor, and `channel::Table::group_alloc` answers NOT_SUPPORTED when no native
+engine is present (`!engine.present(gpu)`). `gsp_route::post` only runs after a native success, so GSP-RM was never
+asked.
+
+Changed (all gated on Turing; other GPUs take the same code as before):
+- `rmapi/gpu.rs`: `Facts::is_turing()`; placeholders for 0xa06c, 0x9067, 0xc46f, 0xc597, 0xc5c0, 0xc5b5 on a Turing.
+- new `gpu/gsp_split_turing.rs` (host-tested): Turing classes, context buffer sizes, golden VA layout, engine
+  exposure, kernel-side heap numbers. NVIDIA file:line references are in its header.
+- `kernel/ga10x_objects.rs`: channel class 0xc46f and golden object 0xc597 on Turing; the group's GR context buffers
+  from GSP-RM's sizes (main page-aligned + 64 subcontext header pages, PM, patch) instead of the RTX 3090 constants;
+  golden buffers at VAs laid out from the reported sizes; dead `*_for_family` tables removed (their Turing numbers
+  contradicted the hardware log).
+- `kernel/ga10x.rs` / `ga10x_mem.rs`: `NV2080_CTRL_CMD_CE_UPDATE_CLASS_DB` (0x20802a06) at boot on Turing; exposed
+  engines = `engineCaps` minus SEC2 minus stubbed copy engines (the RTX 3090 rule hid COPY4, which a TU116 has).
+- `kernel/gsp_route.rs`: `NV2080_CTRL_CMD_FB_GET_INFO_V2` HEAP_SIZE / HEAP_FREE from the kernel side's allocator on
+  Turing; every refused alloc / control on the path is logged without `gsp_route_trace` (`ga10x: refused: ...`,
+  first 512 lines).
+
+Not changed, checked against NVIDIA 580.178.04: the usermode window (0xc461 at `NV_VIRTUAL_FUNCTION` + 0x30000 =
+BAR0 0xbb0000, `kern_gpu_tu102.c:271-289`), the work-submit token (`RUNLIST_ID << 16 | ChID`,
+`kernel_fifo_tu102.c:115-118`), TLB invalidate and interrupt tree (VF registers since TU102), fault method buffers
+(`kchangrpAllocFaultMethodBuffers_GV100`).
+
+Unload: `rmmod nvidia_rs` is refused while a GPU that had its first open is still bound. The runtime kthread
+(`gpu_owner.c` `runtime_kthread_fn` -> `nv_rs_gpu_first_open`) stays parked in `nv_rs_runtime_park` until
+`nv_rs_gpu_owner_runtime_stop` (PCI remove / shutdown / suspend), and holds the module reference of its GPU lease for
+that time. This is the design for every GPU, not a Turing leak: unbind first
+(`echo <bdf> > /sys/bus/pci/drivers/nvidia_rs/unbind`), then `rmmod`.
+
+Open (need the next hardware run): the FB accounting fix rests on the reading that GSP-RM answered HEAP_* from its
+own heap; 64 subcontexts is assumed, not read from GR info; the built-in UVM has not run on a Turing.
+`tools/validate_all.sh` was not run (its last step loads the module); host tests 1000 passed / 0 failed.
+
 ## 0. Latest status (2026-12-01 19:46 UTC)
 
 - **PROACTIVE ROUND 2 100% PARITY PORT COMPLETE (`Wave 6 -> Wave 7 -> Wave 8 -> Wave 9`), GROUNDED STRICTLY IN REA (`nv-kernel.o_binary` 580.178.04 + `captures/golden/stock-620.73.04.json`) & VERIFIED WITH FULL VALIDATION GATES (`1,075` `nv-rs-core` tests + `2` `nv-rs-abi` + `1/1` `stock_capture_controls` with **0 open gaps**, `clippy -D warnings`, `IBT=0` & `IBT=1` `make modules` + `check_kernel_module.py` `largest_stack: 1016` / `0` GOT / `0` `memcpy` / `0` SIMD / `0` naked-ret / `0` bare-indirect, `18/18` `test_gate_cases.py`, and QEMU EDU non-IOMMU + `--iommu`):**

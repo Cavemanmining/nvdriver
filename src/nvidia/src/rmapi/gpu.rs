@@ -2732,6 +2732,10 @@ impl GpuFacts {
         let [architecture, implementation, _] = self.arch();
         architecture == 0x170 && implementation >= 2
     }
+    /// A Turing TU10x / TU11x GPU (PMC_BOOT_0 architecture 0x16), driven through GSP-RM on the GA10x path.
+    pub fn is_turing(&self) -> bool {
+        crate::gpu::gsp_split_turing::is_turing_boot0(self.boot0)
+    }
 }
 
 /// System-wide inputs of the commands above.
@@ -4867,6 +4871,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         {
             if let Some(d) = self.classes.ancestor_device(object.client, object.parent) {
                 if self.gpus.facts_mut(d.gpu_id).is_some_and(|f| f.is_ga10x()) {
+                    return self.child(object, Kind::BinaryApi);
+                }
+            }
+        }
+        // The same on a Turing GPU, with its own classes (`gpuGetEngClassDescriptorList_TU116`: TURING_CHANNEL_GPFIFO_A
+        // 0xc46f, TURING_A 0xc597, TURING_COMPUTE_A 0xc5c0, TURING_DMA_COPY_A 0xc5b5). Without this the native
+        // constructors run, and with no native engine on a GSP-RM GPU the channel group is NOT_SUPPORTED
+        // (`channel::Table::group_alloc`): CUDA's first KEPLER_CHANNEL_GROUP_A fails.
+        if crate::gpu::gsp_split_turing::is_gsp_object_class(object.class) {
+            if let Some(d) = self.classes.ancestor_device(object.client, object.parent) {
+                if self.gpus.facts_mut(d.gpu_id).is_some_and(|f| f.is_turing()) {
                     return self.child(object, Kind::BinaryApi);
                 }
             }

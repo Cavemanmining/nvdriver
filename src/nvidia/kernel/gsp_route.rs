@@ -90,6 +90,34 @@ fn trace(what: &'static [u8], a: u32, b: u32, c: u32, d: u32) {
     }
 }
 
+/// A refused allocation or control on the GA10x path, always in the kernel log (the first `REFUSAL_LINES`; a CUDA
+/// run that fails repeats its refusals): what was refused and why is what the next hardware run needs.
+const REFUSAL_LINES: u32 = 512;
+static REFUSALS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+fn refused(g: Option<&Ga10xGpu>, what: &'static [u8], a: u32, b: u32, c: u32, d: u32) {
+    let n = REFUSALS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    if n > REFUSAL_LINES {
+        return;
+    }
+    let pci = g.map_or(core::ptr::null_mut(), |g| g.pci);
+    let what = if n == REFUSAL_LINES {
+        &b"refused: further refusals are not logged\0"[..]
+    } else {
+        what
+    };
+    unsafe {
+        nv_rs_ga10x_note(
+            pci,
+            what.as_ptr(),
+            u64::from(a),
+            u64::from(b),
+            u64::from(c),
+            u64::from(d),
+        );
+    }
+}
+
 fn err(r: Result<u32, i32>) -> u32 {
     match r {
         Ok(st) => st,
@@ -364,12 +392,13 @@ pub(crate) fn pre(
             return None; // a command the tables do not know: nvdriver's own answer
         }
         wr(top, 28, st);
-        trace(
-            b"control refused (object, command, status)\0",
-            object,
+        refused(
+            Some(g),
+            b"refused: control by the kernel-side checks (command, status, object, size)\0",
             cmd,
             st,
-            0,
+            object,
+            params.len() as u32,
         );
         return Some(0);
     }
@@ -507,7 +536,35 @@ pub(crate) fn pre(
     );
     // a GSP-RM refusal: nvdriver's own answer
     if r != Ok(0) {
+        refused(
+            Some(g),
+            b"refused: control by GSP-RM, nvdriver's own answer follows (command, status, object class, size)\0",
+            cmd,
+            err(r),
+            m.class,
+            params.len() as u32,
+        );
         return None;
+    }
+    if cmd == 0x2080_1303 && g.turing {
+        // NV2080_CTRL_CMD_FB_GET_INFO_V2: HEAP_SIZE and HEAP_FREE are the kernel side's allocator's
+        // (`_kmemsysGetFbInfos`, `kern_mem_sys_ctrl.c:451, 526`: PMA total / free), not GSP-RM's own heap
+        let info = g.mem.info;
+        let used = unsafe { crate::rmapi_node::video_allocated_bytes(g.gpu_id) }
+            .saturating_add(g.mem.int_used);
+        let (heap, free) = nv_rs_core::gpu::gsp_split_turing::kernel_heap_kib(
+            info.heap_base,
+            info.heap_limit,
+            used,
+        );
+        let n = nv_rs_core::gpu::gsp_split_turing::fb_info_kernel_heap(params, heap, free);
+        trace(
+            b"kernel-side: FB info heap (entries, heap KiB, free KiB)\0",
+            n as u32,
+            heap,
+            free,
+            0,
+        );
     }
     if cmd == 0x2080_0170 || cmd == 0x2080_2a0a {
         // answers NVIDIA's kernel side shapes from GSP-RM's (the engines it exposes, CE roles)
@@ -534,12 +591,41 @@ pub(crate) fn post(
     match escape {
         0x2b if top.len() >= 0x20 => {
             let st_off = if top.len() >= 0x30 { 40 } else { 28 };
+            let (client, parent, object, class) = (rd(top, 0), rd(top, 4), rd(top, 8), rd(top, 12));
             if rd(top, st_off) != 0 {
+                // nvdriver's own server refused it before GSP-RM saw it: said when the parent is a GSP-RM object
+                // or the class is one only GSP-RM can run
+                let par = find(client, parent);
+                if par.is_some() || (gsp_only(class) && client_gpu(client).is_some()) {
+                    let g = par
+                        .map(|p| p.gpu)
+                        .or_else(|| client_gpu(client))
+                        .and_then(ga10x::get);
+                    refused(
+                        g.as_deref(),
+                        b"refused: alloc by nvdriver's own server, GSP-RM not asked (class, status, parent, parent class)\0",
+                        class,
+                        rd(top, st_off),
+                        parent,
+                        par.map_or(u32::MAX, |p| p.class),
+                    );
+                }
                 return;
             }
-            let (client, parent, object, class) = (rd(top, 0), rd(top, 4), rd(top, 8), rd(top, 12));
             if let Some(st) = post_alloc(node, client, parent, object, class, params, owner) {
                 if st != 0 {
+                    let g = find(client, parent)
+                        .map(|p| p.gpu)
+                        .or_else(|| client_gpu(client))
+                        .and_then(ga10x::get);
+                    refused(
+                        g.as_deref(),
+                        b"refused: alloc on the GSP-RM path (class, status, parent, object)\0",
+                        class,
+                        st,
+                        parent,
+                        object,
+                    );
                     wr(top, st_off, st);
                 }
             }
@@ -572,6 +658,14 @@ pub(crate) fn post(
         }
         _ => {}
     }
+}
+
+/// A GA10x-path GPU `client` has a GSP-RM client on.
+fn client_gpu(client: u32) -> Option<u32> {
+    table()
+        .iter()
+        .find(|m| m.used && m.class == CLASS_ROOT && m.client == client)
+        .map(|m| m.gpu)
 }
 
 /// The classes that live in GSP-RM on Turing–Blackwell GPUs (nvdriver keeps a placeholder for the handle).
@@ -727,6 +821,14 @@ fn post_alloc(
                 err(r),
             );
             if r != Ok(0) {
+                refused(
+                    Some(&*g),
+                    b"refused: GSP-RM object (class, status or 0x80000000 | errno, parent class, parent)\0",
+                    class,
+                    err(r),
+                    par.class,
+                    parent,
+                );
                 return Some(status(r));
             }
             // back to the caller: the context share's subcontext id, a channel's ChID only (the kernel-side fields

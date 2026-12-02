@@ -81,6 +81,11 @@ pub(crate) struct Ga10xGpu {
     /// Runlist of each RM engine type (`NV2080_ENGINE_TYPE`: GR0 1, COPY0.. 9..), from GSP-RM's device info.
     pub runlist: [u8; 0x40],
     pub runlist_valid: [bool; 0x40],
+    /// A TU10x / TU11x GPU (`Ga10xGsp::is_turing`): Turing classes, context sizes and engine exposure.
+    pub turing: bool,
+    /// The GR context buffers of a channel group (PROMOTE_CTX MAIN, PM, PATCH): the RTX 3090's, or on a TU1xx
+    /// NVIDIA's sizes from GSP-RM's context buffer info (`gsp_split_turing::ctx_sizes`).
+    pub ctx_size: [u64; 3],
 }
 
 const SCRATCH_BYTES: usize = fw::MAX_ELEMENT_BYTES;
@@ -260,6 +265,30 @@ impl Ga10xGpu {
             u64::from(self.gr_size[0x10]),
             u64::from(self.gr_size[0x17]),
         );
+        self.ctx_size = crate::ga10x_objects::CTX_SIZE;
+        if self.turing {
+            let (main, pm, patch) = (self.gr_size[0], self.gr_size[9], self.gr_size[0x10]);
+            let Some(sizes) = nv_rs_core::gpu::gsp_split_turing::ctx_sizes(main, pm, patch) else {
+                ga10x_gsp::error(
+                    self.pci,
+                    b"tu: GSP-RM reported no GR main / patch context buffer (main, PM, patch)\0",
+                    u64::from(main),
+                    u64::from(pm),
+                    u64::from(patch),
+                    0,
+                );
+                return Err(EIO);
+            };
+            self.ctx_size = sizes;
+            ga10x_gsp::note(
+                self.pci,
+                b"tu: channel group context buffers: main (+64 subcontext headers), PM, patch\0",
+                sizes[0],
+                sizes[1],
+                sizes[2],
+                0,
+            );
+        }
         const IDS: [usize; 6] = [3, 4, 5, 6, 10, 11];
         const ENG: [usize; 6] = [0x11, 0x12, 0x13, 0x14, 0x18, 0x18];
         for i in 0..6 {
@@ -315,14 +344,37 @@ impl Ga10xGpu {
         );
         Ok(())
     }
+    /// Turing: `NV2080_CTRL_CMD_CE_UPDATE_CLASS_DB` (0x20802a06, `stubbedCeMask` u32) on GSP-RM's internal
+    /// subdevice, as NVIDIA's kernel side does when it loads its copy engines (`kceStateLoad_GP100` ->
+    /// `kceTopLevelPceLceMappingsUpdate_IMPL` -> `kceUpdateClassDB_KERNEL`, `kernel_ce.c:618`): the copy engines
+    /// without a physical engine are not exposed. A refusal leaves every copy engine of `engineCaps` exposed.
+    #[inline(never)]
+    fn ce_class_db(&mut self) {
+        let mut p = [0u8; 4];
+        let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
+        let r = self.rm_control(c, s, 0x2080_2a06, &mut p);
+        if r == Ok(0) {
+            self.mem.ce_stubbed = u32::from_le_bytes(p);
+        }
+        ga10x_gsp::note(
+            self.pci,
+            b"tu: CE class DB (stubbed CE mask, status, error), engineCaps[0]\0",
+            u64::from(self.mem.ce_stubbed),
+            u64::from(r.unwrap_or(u32::MAX)),
+            r.err().unwrap_or(0) as u64,
+            u64::from(self.mem.info.engine_caps[0]),
+        );
+    }
     #[inline(never)]
     fn boot_rm(&mut self) -> Result<(), i32> {
+        self.turing = !self.gsp.is_null() && unsafe { &*self.gsp }.is_turing();
         let info = self.static_info()?;
         let mut pci = PciInfo::default();
         if unsafe { nv_rs_ga10x_pci_info(self.pci, &mut pci) } != 0 {
             return Err(ENODEV);
         }
         self.mem.init(self.pci, info, pci.bar[1], pci.bar_len[1])?;
+        self.mem.turing = self.turing;
         ga10x_gsp::note(
             self.pci,
             b"heap split: user video memory to, kernel-side from, to\0",
@@ -335,6 +387,20 @@ impl Ga10xGpu {
         self.sys.open(self.pci)?;
         self.gr_buffer_info()?;
         self.device_info()?;
+        if self.turing {
+            self.ce_class_db();
+            ga10x_gsp::note(
+                self.pci,
+                b"tu: runlists COPY0, COPY1, COPY4; valid mask of engine types 0..63\0",
+                u64::from(self.runlist[9]),
+                u64::from(self.runlist[0xa]),
+                u64::from(self.runlist[0xd]),
+                self.runlist_valid
+                    .iter()
+                    .enumerate()
+                    .fold(0u64, |m, (i, &v)| m | u64::from(v) << i),
+            );
+        }
         // events are an optimization (libcuda falls back to its own timeouts): a failure only turns them off
         if let Err(e) = crate::ga10x_events::setup(self) {
             ga10x_gsp::error(self.pci, b"events off (error)\0", e as u64, 0, 0, 0);
