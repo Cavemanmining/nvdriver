@@ -440,7 +440,9 @@ pub fn parse_fwsec_v2(rom: &[u8], v: &VbiosFwsec) -> Result<Fwsec> {
     if imem_phys != 0 || imem_virt != 0 || dmem_phys != 0 || virtual_entry != 0 {
         return Err(Error::Unsupported);
     }
-    let imem_ns_size = imem_load.checked_sub(imem_sec_size).ok_or(Error::BadLayout)?;
+    let imem_ns_size = imem_load
+        .checked_sub(imem_sec_size)
+        .ok_or(Error::BadLayout)?;
     // imemSecPa = IMEMSecBase - IMEMVirtBase + IMEMPhysBase (NVIDIA) = IMEMSecBase (nouveau) here
     if imem_load == 0
         || imem_sec_size == 0
@@ -481,7 +483,9 @@ pub fn parse_fwsec_v2(rom: &[u8], v: &VbiosFwsec) -> Result<Fwsec> {
         return Err(Error::BadLayout);
     }
     let ucode = HsUcode {
-        image_len: code_aligned.checked_add(data_aligned).ok_or(Error::BadLayout)?,
+        image_len: code_aligned
+            .checked_add(data_aligned)
+            .ok_or(Error::BadLayout)?,
         imem_base_img: 0,
         imem_base: 0,
         imem_size: imem_load,
@@ -761,10 +765,8 @@ pub fn parse_booter_tu102(blob: &[u8]) -> Result<BooterTu> {
 /// uses the same numbers for its LibOS2 chips.
 pub fn wpr_heap_tu102(fb_size: u64) -> u64 {
     let gb = fb_size.div_ceil(1 << 30);
-    ((8u64 << 20)
-        + align_up((96u64 << 10) * gb, 1 << 20)
-        + align_up((48u64 << 10) * 2048, 1 << 20))
-    .clamp(64 << 20, 256 << 20)
+    ((8u64 << 20) + align_up((96u64 << 10) * gb, 1 << 20) + align_up((48u64 << 10) * 2048, 1 << 20))
+        .clamp(64 << 20, 256 << 20)
 }
 
 // ---- FB layout (nouveau tu102_gsp_oneinit / r535_gsp_oneinit for GA102) ----

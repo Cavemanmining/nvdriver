@@ -95,7 +95,7 @@ impl FalconIo for Model {
             IMEMT0 => self.imemt = v,
             IMEMD0 => {
                 let addr = self.imemc & 0xfffc;
-                if addr % 256 == 0 {
+                if addr.is_multiple_of(256) {
                     self.blocks
                         .insert(addr / 256, (self.imemt, self.imemc & (1 << 28) != 0));
                 }
@@ -156,7 +156,10 @@ fn reset_pulses_the_engine_waits_for_scrub_and_writes_rm() {
     // no GA102 registers: nothing at RV+0x668 (BCR), +0x210/0x19c/0x198/0x180 (BROM), 0x0f4 is never written
     for (a, _) in &m.writes {
         let o = a - GSP_BASE;
-        assert!(![0x1668, 0x1210, 0x119c, 0x1198, 0x1180, 0x0f4].contains(&o), "{o:#x}");
+        assert!(
+            ![0x1668, 0x1210, 0x119c, 0x1198, 0x1180, 0x0f4].contains(&o),
+            "{o:#x}"
+        );
     }
 }
 
@@ -216,7 +219,10 @@ fn loader_puts_the_bl_on_top_of_imem_and_the_desc_at_dmem_0() {
     assert!((0..8).all(|i| w(i) == 0));
     assert_eq!(w(8), 4); // ctxDma
     assert_eq!((w(9), w(10)), (0x2345_6700, 1)); // codeDmaBase
-    assert_eq!((w(11), w(12), w(13), w(14), w(15)), (0, 0x400, 0x400, 0x9600, 0));
+    assert_eq!(
+        (w(11), w(12), w(13), w(14), w(15)),
+        (0, 0x400, 0x400, 0x9600, 0)
+    );
     assert_eq!((w(16), w(17)), (0x2345_6700 + 0x9a00, 1)); // dataDmaBase
     assert_eq!((w(18), w(19), w(20)), (0x3f0, 0, 0));
 }
@@ -229,8 +235,15 @@ fn loader_refuses_an_imem_too_small_for_the_bl() {
         ..TuHsLayout::default()
     };
     let desc = BlDmemDesc::for_loader(&l, 0x1000).unwrap();
-    let e = setup_loader(&mut m, GSP_BASE, crate::gpu::gsp_ucode::GENERIC_BL_TU102, 0x200, 0xfd, &desc)
-        .unwrap_err();
+    let e = setup_loader(
+        &mut m,
+        GSP_BASE,
+        crate::gpu::gsp_ucode::GENERIC_BL_TU102,
+        0x200,
+        0xfd,
+        &desc,
+    )
+    .unwrap_err();
     assert_eq!(e.stage, Stage::LoaderFit);
 }
 
@@ -276,7 +289,9 @@ fn execute_writes_mailboxes_starts_and_reports_a_halt_timeout() {
     assert!(r.is_ok());
     assert_eq!((m0, m1), (0x1234_5000, 1));
     // ALIAS_EN set: the start goes through CPUCTL_ALIAS
-    assert!(m.writes.contains(&(SEC2_BASE + CPUCTL_ALIAS, CPUCTL_STARTCPU)));
+    assert!(m
+        .writes
+        .contains(&(SEC2_BASE + CPUCTL_ALIAS, CPUCTL_STARTCPU)));
     let mut m = Model::new(GSP_BASE, 0x100);
     m.halt_us = None;
     let (r, _, _) = execute(&mut m, GSP_BASE, Some(0), None, 5_000);

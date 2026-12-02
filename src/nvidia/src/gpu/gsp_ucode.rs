@@ -146,7 +146,10 @@ mod tests {
     fn generic_bl_matches_580_bindata() {
         assert_eq!(GENERIC_BL_TU102.len(), 768);
         // first and last code words of the decoded g_sec2_bl_gp10x.h; the code ends well inside 0x200
-        assert_eq!(&GENERIC_BL_TU102[..8], &[0xd0, 0x00, 0x40, 0x00, 0x00, 0xfe, 0x04, 0x00]);
+        assert_eq!(
+            &GENERIC_BL_TU102[..8],
+            &[0xd0, 0x00, 0x40, 0x00, 0x00, 0xfe, 0x04, 0x00]
+        );
         assert!(GENERIC_BL_TU102[0x170..].iter().all(|&b| b == 0));
         assert_eq!(GENERIC_BL_TU102_START_TAG << 8, 0xfd00);
     }

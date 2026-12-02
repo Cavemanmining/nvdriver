@@ -182,6 +182,7 @@ pub fn imem_blocks(io: &mut impl FalconIo, base: u32) -> u32 {
 /// `s_imemCopyTo_TU102` (gsp/arch/turing/kernel_gsp_falcon_tu102.c:101-155): IMEMC(0) = masked address | AINCW |
 /// SECURE, then for every 64 words (one 256-byte block) IMEMT(0) = tag (`tag >> 8` first, incrementing), IMEMD(0) =
 /// word. `word(off)` returns the source word at byte offset `off` (`src_off + 4 * i`).
+#[allow(clippy::too_many_arguments)]
 pub fn imem_copy(
     io: &mut impl FalconIo,
     base: u32,
@@ -195,7 +196,7 @@ pub fn imem_copy(
     if len == 0 {
         return Ok(());
     }
-    if dst % BLK != 0 || len % 4 != 0 {
+    if !dst.is_multiple_of(BLK) || !len.is_multiple_of(4) {
         return Err(FlcnError::new(Stage::ImemCopy, dst, len));
     }
     let mut c = (dst & MEM_ADDR_MASK) | IMEMC_AINCW;
@@ -230,7 +231,7 @@ pub fn dmem_copy(
     if len == 0 {
         return Ok(());
     }
-    if dst % 4 != 0 || len % 4 != 0 {
+    if !dst.is_multiple_of(4) || !len.is_multiple_of(4) {
         return Err(FlcnError::new(Stage::DmemCopy, dst, len));
     }
     io.wr(base + DMEMC0, (dst & MEM_ADDR_MASK) | DMEMC_AINCW);
@@ -350,23 +351,32 @@ pub fn setup_loader(
     bl_start_tag: u32,
     desc: &BlDmemDesc,
 ) -> Result<LoaderInfo> {
-    let bl_size = bl_code_size
-        .checked_add(BLK - 1)
-        .ok_or(FlcnError::new(Stage::LoaderFit, bl_code_size, 0))?
-        & !(BLK - 1);
+    let bl_size = bl_code_size.checked_add(BLK - 1).ok_or(FlcnError::new(
+        Stage::LoaderFit,
+        bl_code_size,
+        0,
+    ))? & !(BLK - 1);
     if bl_size == 0 || bl_size as usize > bl_code.len() || desc.ctx_dma >= 8 {
-        return Err(FlcnError::new(Stage::LoaderFit, bl_size, bl_code.len() as u32));
+        return Err(FlcnError::new(
+            Stage::LoaderFit,
+            bl_size,
+            bl_code.len() as u32,
+        ));
     }
     disable_ctx_req(io, base);
     let tc = base + FBIF + 4 * desc.ctx_dma;
     rmw(io, tc, 0x7, 0x1 | 0x4);
     let transcfg = io.rd(tc);
     let d = desc.to_bytes();
-    dmem_copy(io, base, 0, BL_DMEM_DESC_BYTES as u32, 0, |o| le_word(&d, o))?;
+    dmem_copy(io, base, 0, BL_DMEM_DESC_BYTES as u32, 0, |o| {
+        le_word(&d, o)
+    })?;
     let blocks = imem_blocks(io, base);
-    let dst_blk = blocks
-        .checked_sub(bl_size / BLK)
-        .ok_or(FlcnError::new(Stage::LoaderFit, base + HWCFG, blocks))?;
+    let dst_blk = blocks.checked_sub(bl_size / BLK).ok_or(FlcnError::new(
+        Stage::LoaderFit,
+        base + HWCFG,
+        blocks,
+    ))?;
     let virt = bl_start_tag << 8;
     imem_copy(io, base, dst_blk << 8, bl_size, false, virt, 0, |o| {
         le_word(bl_code, o)
@@ -404,11 +414,11 @@ pub fn setup_direct(
         l.imem_ns_pa,
         &mut word,
     )?;
-    let sec_dst = l
-        .imem_ns_size
-        .checked_add(BLK - 1)
-        .ok_or(FlcnError::new(Stage::Layout, l.imem_ns_size, 0))?
-        & !(BLK - 1);
+    let sec_dst = l.imem_ns_size.checked_add(BLK - 1).ok_or(FlcnError::new(
+        Stage::Layout,
+        l.imem_ns_size,
+        0,
+    ))? & !(BLK - 1);
     imem_copy(
         io,
         base,

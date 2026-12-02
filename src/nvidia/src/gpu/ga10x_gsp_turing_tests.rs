@@ -93,17 +93,13 @@ fn fwsec_v2_frts_patch_lands_in_the_command_buffer() {
     let mut dmem = image[f.rom_dmem_off as usize..].to_vec();
     assert_eq!(dmem.len(), 0x3f0);
     let frts_addr = 0x1_7fd0_0000u64; // 6 GiB card: FRTS 1 MiB below the VGA workspace
-    let off = patch_fwsec_dmem(
-        &mut dmem,
-        f.interface,
-        FWSEC_CMD_FRTS,
-        frts_addr,
-        0x10_0000,
-    )
-    .unwrap();
+    let off =
+        patch_fwsec_dmem(&mut dmem, f.interface, FWSEC_CMD_FRTS, frts_addr, 0x10_0000).unwrap();
     assert_eq!(off, 0x3b0);
     assert_eq!(rd32(&dmem, 0x360 + 44).unwrap(), FWSEC_CMD_FRTS);
-    let words: Vec<u32> = (0..11).map(|i| rd32(&dmem, 0x3b0 + 4 * i).unwrap()).collect();
+    let words: Vec<u32> = (0..11)
+        .map(|i| rd32(&dmem, 0x3b0 + 4 * i).unwrap())
+        .collect();
     assert_eq!(
         words,
         [1, 24, 0, 0, 0, 2, 1, 20, (frts_addr >> 12) as u32, 0x100, 2]
@@ -146,7 +142,12 @@ fn fwsec_v2_layouts_nvidia_and_nouveau_disagree_on_are_refused() {
     }
     // truncated ROM: the image must fit
     let (rom, v) = v2_rom();
-    for len in [DESC + 8, DESC + 60, DESC + 60 + 0x9a00, DESC + 60 + 0x9a00 + 0x3ef] {
+    for len in [
+        DESC + 8,
+        DESC + 60,
+        DESC + 60 + 0x9a00,
+        DESC + 60 + 0x9a00 + 0x3ef,
+    ] {
         assert!(parse_fwsec(&rom[..len], &v).is_err(), "len {len:#x}");
     }
 }
@@ -165,7 +166,14 @@ fn fwsec_v2_from_a_real_tu116_rom_when_given() {
     assert_eq!(f.version, 2);
     let image = span(&rom, f.rom_image as usize, f.rom_image_len as usize).unwrap();
     let mut dmem = image[f.rom_dmem_off as usize..].to_vec();
-    let off = patch_fwsec_dmem(&mut dmem, f.interface, FWSEC_CMD_FRTS, 0x1_7fd0_0000, 0x10_0000).unwrap();
+    let off = patch_fwsec_dmem(
+        &mut dmem,
+        f.interface,
+        FWSEC_CMD_FRTS,
+        0x1_7fd0_0000,
+        0x10_0000,
+    )
+    .unwrap();
     std::println!("FRTS command at DMEM {off:#x}");
 }
 
@@ -199,7 +207,12 @@ fn tu_booter(sig_count: u32, os_code_off: u32, app_off: u32) -> Vec<u8> {
     wr32(&mut b, ptr + 20, sig_count).unwrap();
     for i in 0..sig_count {
         for j in 0..4 {
-            wr32(&mut b, 0x300 + (i * 16 + j * 4) as usize, 0x5150_0000 | (i << 8) | j).unwrap();
+            wr32(
+                &mut b,
+                0x300 + (i * 16 + j * 4) as usize,
+                0x5150_0000 | (i << 8) | j,
+            )
+            .unwrap();
         }
     }
     let lhw = [os_code_off, 0x100, 0x8400, 0x6200, 1, app_off, 0x8300];
@@ -215,12 +228,20 @@ fn turing_booter_boots_direct_with_signature_index_from_fuse_version_zero() {
     assert_eq!(t.tu.kind, TU_BOOT_DIRECT);
     assert_eq!((t.tu.imem_ns_pa, t.tu.imem_ns_size), (0, 0x100));
     assert_eq!((t.tu.imem_sec_pa, t.tu.imem_sec_size), (0x100, 0x8300));
-    assert_eq!((t.tu.data_offset, t.tu.dmem_pa, t.tu.dmem_size), (0x8400, 0, 0x6200));
+    assert_eq!(
+        (t.tu.data_offset, t.tu.dmem_pa, t.tu.dmem_size),
+        (0x8400, 0, 0x6200)
+    );
     assert_eq!(t.booter.ucode.sig_base_img, 0x8600);
     assert_eq!(t.booter.ucode.dmem_sign, 0x200);
     assert_eq!(t.sig_index, 0);
     // more signatures: numSigs - 1 - fuseVersion(0)
-    assert_eq!(parse_booter_tu102(&tu_booter(3, 0, 0x100)).unwrap().sig_index, 2);
+    assert_eq!(
+        parse_booter_tu102(&tu_booter(3, 0, 0x100))
+            .unwrap()
+            .sig_index,
+        2
+    );
     assert_eq!(tu_booter_signature_index(0), Err(Error::BadLayout));
     // layouts where IMEM placement would differ between NVIDIA and nouveau are refused
     assert!(parse_booter_tu102(&tu_booter(1, 0x100, 0x200)).is_err());
@@ -236,7 +257,12 @@ fn turing_booters_from_files_when_given() {
     for n in ["booter_load-580.bin", "booter_unload-580.bin"] {
         let b = std::fs::read(std::format!("{dir}/{n}")).unwrap();
         let t = parse_booter_tu102(&b).unwrap();
-        std::println!("{n}: {:#x?} sig_index {} of {}", t.tu, t.sig_index, t.booter.ucode.sig_count);
+        std::println!(
+            "{n}: {:#x?} sig_index {} of {}",
+            t.tu,
+            t.sig_index,
+            t.booter.ucode.sig_count
+        );
     }
 }
 
@@ -249,7 +275,8 @@ fn turing_wpr_heap_is_libos2() {
     // 24 GiB TU102: 8 + 3 + 96 (96 KiB x 24 = 2.25 MiB -> 3)
     assert_eq!(wpr_heap_tu102(24 << 30), 107 << 20);
     let mut l = fb_layout(6144, 0).unwrap();
-    l.place_wpr2_with_heap(0x1000, 30_469_792, wpr_heap_tu102(l.fb_size)).unwrap();
+    l.place_wpr2_with_heap(0x1000, 30_469_792, wpr_heap_tu102(l.fb_size))
+        .unwrap();
     assert_eq!(l.heap_size % (1 << 20), 0);
     assert!(l.heap_size >= 105 << 20);
     assert_eq!(l.wpr2_addr % (1 << 20), 0);
@@ -258,6 +285,7 @@ fn turing_wpr_heap_is_libos2() {
     let mut g = fb_layout(6144, 0).unwrap();
     let mut h = g;
     g.place_wpr2(0x1000, 30_469_792).unwrap();
-    h.place_wpr2_with_heap(0x1000, 30_469_792, 127 << 20).unwrap();
+    h.place_wpr2_with_heap(0x1000, 30_469_792, 127 << 20)
+        .unwrap();
     assert_eq!(g, h);
 }

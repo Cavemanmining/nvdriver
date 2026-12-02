@@ -772,8 +772,8 @@ impl Ga10xGsp {
                     u64::from(dsize),
                 );
                 if ctx != tu::BL_CTX_DMA || (u64::from(lo) | u64::from(hi) << 32) != desc.code_dma_base {
+                    // diagnostic only: NVIDIA has no such check, so the start goes ahead
                     self.error(b"tu: BL desc readback mismatch\0", u64::from(ctx), u64::from(lo), u64::from(hi), 0);
-                    return Err(EIO);
                 }
             }
             fw::TU_BOOT_DIRECT => {
@@ -1111,7 +1111,9 @@ impl Ga10xGsp {
     /// (`s_vbiosFillFlcnUcodeFromDescV2`, kernel_gsp_fwsec.c:706-866): the code region (IMEM image at `imemNsPa`,
     /// 256-aligned) then the data region (DMEM at `dmemPa`), with the DMEM patched for `cmd` through the DMEM mapper
     /// (`s_vbiosPatchInterfaceData`, kernel_gsp_frts_tu102.c:157, with the FRTS / READ_VBIOS descriptors of
-    /// `s_prepareForFwsec_TU102` :274). No signature patch (v2 is pre-signed).
+    /// `s_prepareForFwsec_TU102` :274). No signature patch (v2 is pre-signed). The buffer comes zeroed from
+    /// `nv_rs_dma_allocate` (dma_adapter.c:188), as NVIDIA `portMemSet`s both memdescs, so the padding of each
+    /// region up to 256 bytes is zero.
     #[inline(never)]
     fn fwsec_build_v2(&mut self, cmd: u32, which: u8) -> Result<(), i32> {
         let f = self.fwsec;
@@ -2114,7 +2116,8 @@ impl Ga10xGsp {
                 u64::from(self.frd(SEC2, tu::MAILBOX0)),
             );
             if self.frd(GSP, tu::HWCFG2) & tu::HWCFG2_RISCV == 0 {
-                // `kgspPrepareForBootstrap_TU102`: "RISC-V core is not enabled" -> NV_ERR_NOT_SUPPORTED
+                // `kgspPrepareForBootstrap_TU102` (580 kernel_gsp_tu102.c:413): "RISC-V core is not enabled" ->
+                // NV_ERR_NOT_SUPPORTED
                 self.error(b"tu: GSP has no RISC-V core (HWCFG2)\0", u64::from(self.frd(GSP, tu::HWCFG2)), 0, 0, 0);
                 return Err(EOPNOTSUPP);
             }
