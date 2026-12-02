@@ -168,6 +168,7 @@ pub mod thermal_power;
 pub mod thread_timeout;
 pub mod timeout;
 pub mod timer;
+pub mod tu102_falcon;
 pub mod vbios_devinit;
 pub mod video_falcon;
 pub mod vrr_gsync;
