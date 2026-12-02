@@ -289,3 +289,13 @@ fn turing_wpr_heap_is_libos2() {
         .unwrap();
     assert_eq!(g, h);
 }
+
+/// The channel group's main GR context buffer of a GTX 1660 SUPER: GSP-RM 580.178.04 reports 0x90a00 for
+/// `engine[GRAPHICS]`, and with per-subcontext headers and 64 subcontexts `kgraphicsGetMainCtxBufferSize_IMPL`
+/// (`kernel_graphics.c:1758-1772`) gives the page-aligned size plus 64 header pages. CUDA ran on the card with
+/// exactly this size; the raw 0x90a00 (no header support reported) is not even page-aligned.
+#[test]
+fn tu116_main_context_buffer_has_its_subcontext_headers() {
+    assert_eq!(main_ctx_buffer_size(0x9_0a00, 64, true), 0xd_1000);
+    assert_eq!(main_ctx_buffer_size(0x9_0a00, 64, false), 0x9_0a00);
+}
